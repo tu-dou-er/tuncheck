@@ -3,7 +3,7 @@
 # No credentials or Tunnel Token are stored in this project.
 set -Eeuo pipefail
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 APP="Argo Tunnel Manager"
 CONFIG_DIR="/etc/argo-tunnel-manager"
 LOG_DIR="/var/log/argo-tunnel-manager"
@@ -13,7 +13,6 @@ MODE="standard"
 VERBOSE=0
 DRY_RUN=0
 
-# Standard profile: based on the user's Ubuntu 24.04 VPS configuration.
 STD_IFACE="cbonline"
 STD_ADDR="169.254.1.1/32"
 STD_ROUTES=("198.41.192.0/24" "198.41.200.0/24")
@@ -58,13 +57,56 @@ warn() { printf '%s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; log "WARN: $*"; ((WARN
 fail() { printf '%s✗%s %s\n' "$C_RED" "$C_RESET" "$*"; log "ERROR: $*"; ((ERRORS+=1)); }
 line() { printf '%s\n' "────────────────────────────────────────────"; }
 pause() { echo; read -r -p "按回车键继续..." _ || true; }
+
 need_root() {
   if (( EUID != 0 )); then
     echo "请使用 root 权限运行：sudo bash argo.sh"
     exit 1
   fi
 }
+
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# 首次通过 curl 临时运行时，自动安装为 /usr/local/bin/tc。
+# 后续直接输入 tc 启动，不会重复安装。
+SELF_URL="https://raw.githubusercontent.com/tu-dou-er/tuncheck/main/argo.sh"
+INSTALL_PATH="/usr/local/bin/tc"
+install_self() {
+  if [[ "${BASH_SOURCE[0]}" == "$INSTALL_PATH" ]]; then
+    return 0
+  fi
+
+  if ! have curl; then
+    warn "未找到 curl，无法自动安装 tc；当前菜单仍可使用"
+    return 0
+  fi
+
+  local tmp
+  tmp="$(mktemp)" || {
+    warn "无法创建临时文件，跳过自动安装"
+    return 0
+  }
+
+  if ! curl -fsSL "$SELF_URL" -o "$tmp"; then
+    rm -f "$tmp"
+    warn "GitHub 下载失败，当前菜单仍可使用"
+    return 0
+  fi
+
+  if ! bash -n "$tmp"; then
+    rm -f "$tmp"
+    fail "下载的脚本未通过 Bash 语法检查，取消自动安装"
+    return 0
+  fi
+
+  if install -D -m 0755 "$tmp" "$INSTALL_PATH"; then
+    ok "已自动安装启动命令：tc"
+    info "以后重新登录 VPS，输入 tc 即可启动本工具"
+  else
+    warn "自动安装 tc 失败；当前菜单仍可使用"
+  fi
+  rm -f "$tmp"
+}
 
 run_cmd() {
   local description="$1"; shift
@@ -104,7 +146,6 @@ detect_profile() {
     return
   fi
 
-  # General profile: discover service/user/interface where possible.
   detect_service || true
   if ip link show "$IFACE" >/dev/null 2>&1; then
     :
@@ -168,7 +209,6 @@ check_system() {
   if systemctl is-active --quiet "$ARGO_SERVICE.service"; then status_line "Argo 服务" ok "$ARGO_SERVICE.service 正在运行"; else status_line "Argo 服务" fail "$ARGO_SERVICE.service 未运行"; fi
   if systemctl is-active --quiet "$REDSOCKS_SERVICE.service"; then status_line "redsocks 服务" ok "$REDSOCKS_SERVICE.service 正在运行"; else status_line "redsocks 服务" warn "$REDSOCKS_SERVICE.service 未运行"; fi
   if systemctl is-active --quiet sing-box.service; then status_line "sing-box 服务" ok "正在运行"; else status_line "sing-box 服务" warn "未运行或服务名不同"; fi
-
   get_argo_uid
   if [[ -n "$ARGO_UID" ]]; then status_line "Argo 运行 UID" ok "$ARGO_UID"; else status_line "Argo 运行 UID" fail "无法识别服务运行用户"; fi
 
@@ -225,8 +265,9 @@ check_system() {
 backup_file() {
   local file="$1"
   [[ -e "$file" ]] || return 0
-  mkdir -p "$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)"
-  cp -a "$file" "$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)/" 2>/dev/null || true
+  local backup_dir="$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$backup_dir"
+  cp -a "$file" "$backup_dir/" 2>/dev/null || true
 }
 
 apply_network() {
@@ -240,7 +281,6 @@ apply_network() {
     fail "无法识别 $ARGO_SERVICE.service 的运行 UID，停止修改"
     return 1
   fi
-
   if ! ip link show "$IFACE" >/dev/null 2>&1; then
     run_cmd "创建 dummy 网卡 $IFACE" ip link add "$IFACE" type dummy || return 1
   fi
@@ -255,7 +295,6 @@ apply_network() {
   if ! iptables -t nat -S "$CHAIN" >/dev/null 2>&1; then
     run_cmd "创建 NAT 链 $CHAIN" iptables -t nat -N "$CHAIN" || return 1
   fi
-  # Only manage this dedicated chain; do not flush unrelated firewall chains.
   iptables -t nat -F "$CHAIN" >>"$LOG_FILE" 2>&1 || return 1
   run_cmd "设置回环地址豁免" iptables -t nat -A "$CHAIN" -d 127.0.0.0/8 -j RETURN || return 1
   run_cmd "设置 TCP 重定向到 redsocks" iptables -t nat -A "$CHAIN" -p tcp -j REDIRECT --to-ports "$REDSOCKS_PORT" || return 1
@@ -272,10 +311,11 @@ install_persistence() {
   local setup="/usr/local/sbin/argo-network-setup"
   local unit="/etc/systemd/system/argo-network-setup.service"
   local dropin="/etc/systemd/system/${ARGO_SERVICE}.service.d/manager.conf"
-  backup_file "$setup"; backup_file "$unit"; backup_file "$dropin"
-  mkdir -p "$(dirname "$setup")" "$(dirname "$dropin")" "$CONFIG_DIR"
   local envfile="/etc/default/argo-network-setup"
-  backup_file "$envfile"
+
+  backup_file "$setup"; backup_file "$unit"; backup_file "$dropin"; backup_file "$envfile"
+  mkdir -p "$(dirname "$setup")" "$(dirname "$dropin")" "$CONFIG_DIR"
+
   {
     printf 'ARGO_IFACE=%q\n' "$IFACE"
     printf 'ARGO_ADDR=%q\n' "$ADDR"
@@ -285,6 +325,7 @@ install_persistence() {
     printf 'ARGO_SERVICE=%q\n' "$ARGO_SERVICE"
   } > "$envfile"
   chmod 0600 "$envfile"
+
   cat > "$setup" <<'SETUP'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -311,12 +352,13 @@ iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner "$UID_NUM" -j "$CHAIN" 2>/
   iptables -t nat -I OUTPUT 1 -p tcp -m owner --uid-owner "$UID_NUM" -j "$CHAIN"
 SETUP
   chmod 0755 "$setup"
-  cat > "$unit" <<'UNIT'
+
+  cat > "$unit" <<UNIT
 [Unit]
 Description=Argo Tunnel Network Setup
 Wants=network-online.target
 After=network-online.target
-Before=argo.service
+Before=${ARGO_SERVICE}.service
 
 [Service]
 Type=oneshot
@@ -327,13 +369,13 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
-  # Ensure the dependency uses the actual detected service name.
-  sed -i "s/Before=argo.service/Before=${ARGO_SERVICE}.service/" "$unit"
+
   cat > "$dropin" <<'DROPIN'
 [Unit]
 Requires=argo-network-setup.service
 After=argo-network-setup.service
 DROPIN
+
   if run_cmd "重新加载 systemd 配置" systemctl daemon-reload &&
      run_cmd "启用网络自动恢复服务" systemctl enable argo-network-setup.service; then
     ok "开机自动恢复已配置"
@@ -348,7 +390,9 @@ repair_all() {
   echo "不会修改 sing-box 配置，也不会读取或上传 Tunnel Token。"
   read -r -p "确认继续？[y/N] " answer
   [[ "$answer" =~ ^[Yy]$ ]] || { info "已取消"; return; }
+
   apply_network || { fail "网络修复未完成"; return 1; }
+
   if systemctl list-unit-files "${ARGO_SERVICE}.service" --no-legend 2>/dev/null | grep -q "${ARGO_SERVICE}.service"; then
     install_persistence || warn "开机自动恢复配置可能未完成"
     if ! systemctl is-active --quiet "$ARGO_SERVICE.service"; then
@@ -359,6 +403,7 @@ repair_all() {
   else
     warn "未找到 Argo systemd 服务，已完成网络部分修复"
   fi
+
   echo
   info "修复步骤已执行，正在复检..."
   ERRORS=0; WARNINGS=0
@@ -367,7 +412,8 @@ repair_all() {
 
 show_tunnel() {
   echo; echo "【Argo 隧道状态】"; line
-  systemctl status "$ARGO_SERVICE.service" --no-pager -l 2>&1 | sed -E 's/(--token[ =])[A-Za-z0-9._-]+/\1[已隐藏]/g' || true
+  systemctl status "$ARGO_SERVICE.service" --no-pager -l 2>&1 \
+    | sed -E 's/(--token[ =])[A-Za-z0-9._-]+/\1[已隐藏]/g' || true
   echo; echo "最近连接记录："
   journalctl -u "$ARGO_SERVICE.service" --since "-30 min" --no-pager 2>/dev/null \
     | grep -E "Registered tunnel connection|Connection .*registered|ERR|error" \
@@ -389,7 +435,9 @@ show_network() {
   echo; echo "SOCKS5 测试："
   if have curl; then
     curl -I -sS --connect-timeout 5 --max-time 12 --socks5-hostname "$SOCKS_HOST:$SOCKS_PORT" https://www.cloudflare.com 2>&1 | head -n 5 || true
-  else echo "curl 未安装"; fi
+  else
+    echo "curl 未安装"
+  fi
 }
 
 mode_menu() {
@@ -447,9 +495,11 @@ main_menu() {
 
 main() {
   need_root
+  install_self
   mkdir -p "$LOG_DIR" "$CONFIG_DIR"
   if [[ "${1:-}" == "--check" ]]; then MODE="${2:-standard}"; detect_profile; ERRORS=0; WARNINGS=0; check_system; exit 0; fi
   if [[ "${1:-}" == "--repair" ]]; then MODE="${2:-standard}"; detect_profile; repair_all; exit $?; fi
   mode_menu
 }
+
 main "$@"
